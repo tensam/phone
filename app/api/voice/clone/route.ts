@@ -8,6 +8,10 @@ import { getVoice, updateVoice } from "@/lib/store";
 
 export const runtime = "nodejs";
 
+/** Hard cap on uploaded sample size — webm/opus is ~16 KB/s, so 25 MB
+ * is roughly 25 minutes of speech, well above any reasonable IVC sample. */
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
 /**
  * Accept a voice sample upload (multipart form) and either:
  *   - forward to ElevenLabs IVC (when ELEVENLABS_API_KEY is set), and/or
@@ -32,6 +36,13 @@ export async function POST(req: Request) {
     return NextResponse.json(
       { error: "voiceId and sample are required" },
       { status: 400 },
+    );
+  }
+
+  if (file.size > MAX_UPLOAD_BYTES) {
+    return NextResponse.json(
+      { error: `sample too large (max ${MAX_UPLOAD_BYTES} bytes)` },
+      { status: 413 },
     );
   }
 

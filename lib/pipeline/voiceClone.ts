@@ -33,6 +33,12 @@ export function computeQuality(totalSeconds: number): number {
  * filesystem (local dev, long-running containers, Vercel preview with
  * `/tmp`, etc). Returns `null` if the filesystem is read-only.
  */
+/** Strip anything that isn't `[A-Za-z0-9_-]` so user-supplied IDs can't
+ * traverse out of the voices directory or write to unexpected paths. */
+function safeSlug(input: string): string {
+  return input.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) || "voice";
+}
+
 export async function saveLocalSample(
   voiceId: string,
   bytes: Uint8Array,
@@ -41,8 +47,15 @@ export async function saveLocalSample(
   try {
     const dir = path.join(process.cwd(), "public", "voices");
     fs.mkdirSync(dir, { recursive: true });
-    const filename = `${voiceId}-${Date.now()}.${ext}`;
-    fs.writeFileSync(path.join(dir, filename), bytes);
+    const safeId = safeSlug(voiceId);
+    const safeExt = safeSlug(ext);
+    const filename = `${safeId}-${Date.now()}.${safeExt}`;
+    const target = path.join(dir, filename);
+    // Belt + braces: refuse if the resolved path escapes the voices dir.
+    if (!path.resolve(target).startsWith(path.resolve(dir) + path.sep)) {
+      return null;
+    }
+    fs.writeFileSync(target, bytes);
     return `/voices/${filename}`;
   } catch (err) {
     if (process.env.NODE_ENV !== "production") {

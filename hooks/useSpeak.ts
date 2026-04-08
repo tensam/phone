@@ -37,7 +37,7 @@ export function useSpeak() {
         const res = await fetch("/api/tts", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(opts.voiceId ? { text, ...opts } : { text, ...opts }),
+          body: JSON.stringify({ text, ...opts }),
         });
 
         if (res.status === 200) {

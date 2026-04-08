@@ -65,6 +65,10 @@ export function useSpeechRecognition(opts: Options) {
   const recRef = useRef<ISpeechRecognition | null>(null);
   const optsRef = useRef(opts);
   optsRef.current = opts;
+  // Tracks user intent: true between explicit start() and stop() calls.
+  // Used to auto-restart the recognizer after Chrome silently ends it
+  // (which happens every ~30-60s of silence in continuous mode).
+  const wantListeningRef = useRef(false);
 
   useEffect(() => {
     const Ctor = getCtor();
@@ -102,6 +106,16 @@ export function useSpeechRecognition(opts: Options) {
     };
 
     rec.onend = () => {
+      // Chrome ends the recognizer after ~30s of silence even with
+      // continuous=true. If the user hasn't explicitly stopped, restart.
+      if (wantListeningRef.current) {
+        try {
+          rec.start();
+          return;
+        } catch {
+          /* race — fall through */
+        }
+      }
       setListening(false);
     };
 
@@ -127,6 +141,7 @@ export function useSpeechRecognition(opts: Options) {
   const start = useCallback(() => {
     const rec = recRef.current;
     if (!rec) return;
+    wantListeningRef.current = true;
     try {
       rec.start();
       setListening(true);
@@ -136,6 +151,7 @@ export function useSpeechRecognition(opts: Options) {
   }, []);
 
   const stop = useCallback(() => {
+    wantListeningRef.current = false;
     const rec = recRef.current;
     if (!rec) return;
     try {
