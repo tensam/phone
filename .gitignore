@@ -18,6 +18,11 @@ build/
 .DS_Store
 *.pem
 
+# tuwa runtime state — the JSON store is rewritten on every mutation, and
+# user voice samples go under public/voices/. Don't commit either.
+data/
+public/voices/
+
 # debug
 npm-debug.log*
 yarn-debug.log*
