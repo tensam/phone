@@ -1,6 +1,16 @@
-// In-memory demo store. Everything lives in module state: the Next dev server
-// keeps one instance per process, which is fine for a prototype. Swap for
-// Postgres / Redis when this graduates from a vibe-demo.
+// Durable store backed by a JSON file under ./data/tuwa.json.
+//
+// We picked a plain JSON file (instead of SQLite / Postgres) because:
+//  - zero native deps (works in every deployment target out of the box)
+//  - the demo write volume is trivial (a few mutations per call)
+//  - it is trivial to inspect and edit by hand while debugging
+//
+// The file is loaded on module init and rewritten synchronously on every
+// mutation. We cache the parsed copy in module state and sync globalThis for
+// HMR safety.
+
+import fs from "node:fs";
+import path from "node:path";
 
 export type CallDirection = "outbound" | "inbound" | "bridge";
 
@@ -12,6 +22,8 @@ export type TranscriptTurn = {
   sourceLang: string;
   translated: string;
   targetLang: string;
+  /** Optional pointer to a saved audio blob on disk (public/recordings/...) */
+  audioUrl?: string;
 };
 
 export type Call = {
@@ -24,11 +36,8 @@ export type Call = {
   startedAt: string;
   endedAt?: string;
   durationSeconds: number;
-  /** Which voice preset was used for TTS on the user side. */
   voiceId: string;
-  /** Linked outbound task, if any. */
   taskId?: string;
-  /** Linked external agent, if any (openclaw, claude-code, etc). */
   agentId?: string;
   transcript: TranscriptTurn[];
   status: "ringing" | "live" | "completed" | "failed";
@@ -55,12 +64,13 @@ export type ExternalAgent = {
   name: string;
   provider: "openclaw" | "claude-code" | "codex" | "custom";
   endpoint: string;
-  /** Inbound phone number assigned to this agent on the tuwa network. */
   inboundNumber: string;
   allowOutbound: boolean;
   allowInbound: boolean;
   voiceId: string;
   createdAt: string;
+  /** Optional shared secret sent as `X-Tuwa-Signature` to the agent. */
+  secret?: string;
 };
 
 export type VoicePreset = {
@@ -68,9 +78,15 @@ export type VoicePreset = {
   label: string;
   language: string;
   sampleCount: number;
-  /** Clone quality improves with each call, capped at 100. */
+  /** Total seconds of voice audio ever recorded for this voice. */
+  totalSeconds: number;
+  /** Clone quality in [0,100]. Real function of totalSeconds, capped. */
   quality: number;
   isDefault: boolean;
+  /** Where the last sample was written (public/voices/xxx.webm). */
+  lastSampleUrl?: string;
+  /** ID from an external provider (e.g. ElevenLabs voice_id). */
+  externalId?: string;
 };
 
 type DB = {
@@ -81,7 +97,8 @@ type DB = {
   hotline: string;
 };
 
-const globalKey = "__tuwa_store__" as const;
+const DATA_DIR = path.join(process.cwd(), "data");
+const DATA_FILE = path.join(DATA_DIR, "tuwa.json");
 
 function seed(): DB {
   const now = new Date();
@@ -93,7 +110,8 @@ function seed(): DB {
       id: "v_default_you",
       label: "Your voice",
       language: "en",
-      sampleCount: 14,
+      sampleCount: 2,
+      totalSeconds: 40,
       quality: 72,
       isDefault: true,
     },
@@ -102,6 +120,7 @@ function seed(): DB {
       label: "Warm — Hana",
       language: "ja",
       sampleCount: 0,
+      totalSeconds: 0,
       quality: 100,
       isDefault: false,
     },
@@ -110,6 +129,7 @@ function seed(): DB {
       label: "Crisp — Mateo",
       language: "es",
       sampleCount: 0,
+      totalSeconds: 0,
       quality: 100,
       isDefault: false,
     },
@@ -118,6 +138,7 @@ function seed(): DB {
       label: "Calm — Aaliyah",
       language: "ar",
       sampleCount: 0,
+      totalSeconds: 0,
       quality: 100,
       isDefault: false,
     },
@@ -164,19 +185,6 @@ function seed(): DB {
       callId: "c_sushi",
       result:
         "Confirmed 7pm Friday, 2 seats at the sushi bar. Shellfish allergy noted on booking.",
-    },
-    {
-      id: "t_clinic",
-      createdAt: iso(20),
-      title: "Schedule dermatology follow-up",
-      instructions:
-        "Call Dr. Lim's clinic, reschedule my existing appointment to any afternoon slot next week.",
-      peerNumber: "+65 6100 2233",
-      peerLang: "zh",
-      yourLang: "en",
-      scheduledAt: iso(-30),
-      status: "scheduled",
-      voiceId: "v_default_you",
     },
   ];
 
@@ -235,41 +243,6 @@ function seed(): DB {
         },
       ],
     },
-    {
-      id: "c_hotel_ma",
-      direction: "bridge",
-      peerNumber: "+212 5 24 38 80 00",
-      peerName: "Riad Marrakech",
-      yourLang: "en",
-      peerLang: "ar",
-      startedAt: iso(300),
-      endedAt: iso(296),
-      durationSeconds: 241,
-      voiceId: "v_default_you",
-      status: "completed",
-      costCents: 28,
-      transcript: [
-        {
-          id: "h1",
-          at: iso(300),
-          speaker: "you",
-          source: "Hi, checking about my booking for next Tuesday.",
-          sourceLang: "en",
-          translated: "مرحبًا، أتصل للاستفسار عن حجزي ليوم الثلاثاء المقبل.",
-          targetLang: "ar",
-        },
-        {
-          id: "h2",
-          at: iso(299),
-          speaker: "peer",
-          source: "أهلاً بك، الحجز مؤكد. هل تحتاج نقلًا من المطار؟",
-          sourceLang: "ar",
-          translated:
-            "Welcome — your booking is confirmed. Do you need an airport pickup?",
-          targetLang: "en",
-        },
-      ],
-    },
   ];
 
   return {
@@ -281,11 +254,49 @@ function seed(): DB {
   };
 }
 
-// @ts-expect-error augmenting globalThis for hot-reload safety
-const store: DB = globalThis[globalKey] ?? ((globalThis[globalKey] = seed()));
+function loadFromDisk(): DB {
+  try {
+    if (!fs.existsSync(DATA_FILE)) {
+      const fresh = seed();
+      persist(fresh);
+      return fresh;
+    }
+    const raw = fs.readFileSync(DATA_FILE, "utf8");
+    const parsed = JSON.parse(raw) as DB;
+    return parsed;
+  } catch (err) {
+    console.warn("[tuwa] failed to load store, reseeding:", err);
+    const fresh = seed();
+    try {
+      persist(fresh);
+    } catch {
+      /* ignore — read-only fs */
+    }
+    return fresh;
+  }
+}
+
+function persist(db: DB): void {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2));
+  } catch (err) {
+    console.warn("[tuwa] failed to persist store:", err);
+  }
+}
+
+// Cache the parsed store on globalThis so HMR reloads don't lose in-memory
+// state between module evaluations.
+type GlobalWithStore = typeof globalThis & { __tuwa_store__?: DB };
+const g = globalThis as GlobalWithStore;
+const store: DB = g.__tuwa_store__ ?? (g.__tuwa_store__ = loadFromDisk());
 
 export function getStore(): DB {
   return store;
+}
+
+export function save(): void {
+  persist(store);
 }
 
 export function randomId(prefix: string): string {
@@ -294,17 +305,46 @@ export function randomId(prefix: string): string {
 
 export function addCall(call: Call): Call {
   store.calls.unshift(call);
+  save();
   return call;
+}
+
+export function updateCall(
+  id: string,
+  mutator: (c: Call) => Call,
+): Call | undefined {
+  const idx = store.calls.findIndex((c) => c.id === id);
+  if (idx === -1) return undefined;
+  store.calls[idx] = mutator(store.calls[idx]);
+  save();
+  return store.calls[idx];
 }
 
 export function addTask(task: OutboundTask): OutboundTask {
   store.tasks.unshift(task);
+  save();
   return task;
+}
+
+export function updateTask(
+  id: string,
+  mutator: (t: OutboundTask) => OutboundTask,
+): OutboundTask | undefined {
+  const idx = store.tasks.findIndex((t) => t.id === id);
+  if (idx === -1) return undefined;
+  store.tasks[idx] = mutator(store.tasks[idx]);
+  save();
+  return store.tasks[idx];
 }
 
 export function addAgent(agent: ExternalAgent): ExternalAgent {
   store.agents.unshift(agent);
+  save();
   return agent;
+}
+
+export function getAgent(id: string): ExternalAgent | undefined {
+  return store.agents.find((a) => a.id === id);
 }
 
 export function updateVoice(
@@ -314,5 +354,10 @@ export function updateVoice(
   const idx = store.voices.findIndex((v) => v.id === id);
   if (idx === -1) return undefined;
   store.voices[idx] = mutator(store.voices[idx]);
+  save();
   return store.voices[idx];
+}
+
+export function getVoice(id: string): VoicePreset | undefined {
+  return store.voices.find((v) => v.id === id);
 }

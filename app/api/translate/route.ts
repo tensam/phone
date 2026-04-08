@@ -1,18 +1,28 @@
 import { NextResponse } from "next/server";
-import { translate, estimatedLatencyMs } from "@/lib/translate";
+import { translate } from "@/lib/pipeline/translate";
+
+export const runtime = "nodejs";
 
 export async function POST(req: Request) {
-  const { text, target } = await req.json();
-  if (typeof text !== "string" || typeof target !== "string") {
+  const body = await req.json().catch(() => ({}));
+  const text: string = body?.text ?? "";
+  const from: string = body?.from ?? "en";
+  const to: string = body?.to ?? body?.target ?? "en";
+
+  if (typeof text !== "string") {
     return NextResponse.json(
-      { error: "text and target are required" },
+      { error: "text must be a string" },
       { status: 400 },
     );
   }
+
+  const result = await translate(text, from, to);
   return NextResponse.json({
     text,
-    target,
-    translated: translate(text, target),
-    latencyMs: estimatedLatencyMs(target),
+    from,
+    to,
+    translated: result.text,
+    provider: result.provider,
+    latencyMs: result.latencyMs,
   });
 }

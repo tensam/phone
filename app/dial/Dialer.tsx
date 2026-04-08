@@ -1,12 +1,14 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { LanguagePicker } from "@/components/LanguagePicker";
 import { Waveform } from "@/components/Waveform";
 import { findLanguage } from "@/lib/languages";
-import { translate, estimatedLatencyMs } from "@/lib/translate";
+import { estimatedLatencyMs } from "@/lib/translate";
 import type { VoicePreset } from "@/lib/store";
+import { useSpeechRecognition } from "@/hooks/useSpeechRecognition";
+import { useSpeak } from "@/hooks/useSpeak";
 
 type TurnRow = {
   id: string;
@@ -16,18 +18,21 @@ type TurnRow = {
   translated: string;
   targetLang: string;
   at: number;
+  /** Latency of the translation step for this turn, in ms. */
+  latencyMs?: number;
 };
 
 type CallState = "idle" | "ringing" | "live" | "ended";
 
-const SAMPLE_SCRIPT: { speaker: "you" | "peer"; text: string }[] = [
-  { speaker: "you", text: "Hello, I'd like to book a table for two at 7 PM tonight, please." },
-  { speaker: "peer", text: "もちろんです。お名前を伺ってもよろしいですか？" },
-  { speaker: "you", text: "It's under Sam. One note — no shellfish, please." },
-  { speaker: "peer", text: "承知いたしました。確認いたします、少々お待ちください。" },
-  { speaker: "you", text: "Thank you for your help." },
-  { speaker: "peer", text: "ご予約を確定いたしました。お待ちしております。" },
-];
+const toLocale = (c: string) => {
+  const map: Record<string, string> = {
+    en: "en-US", zh: "zh-CN", ja: "ja-JP", ko: "ko-KR",
+    es: "es-ES", fr: "fr-FR", de: "de-DE", it: "it-IT",
+    pt: "pt-PT", ru: "ru-RU", ar: "ar-SA", hi: "hi-IN",
+    vi: "vi-VN", th: "th-TH", tr: "tr-TR", id: "id-ID",
+  };
+  return map[c] ?? c;
+};
 
 export function Dialer({ voices }: { voices: VoicePreset[] }) {
   const [number, setNumber] = useState("+81 3 5555 0199");
@@ -38,13 +43,74 @@ export function Dialer({ voices }: { voices: VoicePreset[] }) {
   );
   const [state, setState] = useState<CallState>("idle");
   const [turns, setTurns] = useState<TurnRow[]>([]);
-  const [composing, setComposing] = useState<string>("");
   const [elapsed, setElapsed] = useState(0);
+  const [muted, setMuted] = useState(false);
+  const [translateProvider, setTranslateProvider] = useState<string>("");
   const timerRef = useRef<number | null>(null);
-  const scriptIdxRef = useRef(0);
+  const callStartedRef = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const turnsRef = useRef<TurnRow[]>([]);
+  turnsRef.current = turns;
 
-  // Call timer
+  const { speak, cancel: stopSpeaking } = useSpeak();
+
+  // ---- Speech recognition ----
+  const handleFinal = useCallback(
+    async (text: string) => {
+      if (muted) return;
+      const sourceLang = yourLang;
+      const targetLang = peerLang;
+
+      // 1. Call the translation API.
+      let translated = text;
+      let latency = 0;
+      let provider = "";
+      try {
+        const res = await fetch("/api/translate", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text, from: sourceLang, to: targetLang }),
+        });
+        if (res.ok) {
+          const json = await res.json();
+          translated = json.translated ?? text;
+          latency = json.latencyMs ?? 0;
+          provider = json.provider ?? "";
+          setTranslateProvider(provider);
+        }
+      } catch (err) {
+        console.warn("[tuwa dialer] translate failed:", err);
+      }
+
+      // 2. Push the new turn into the transcript.
+      setTurns((prev) => [
+        ...prev,
+        {
+          id: `tr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          speaker: "you",
+          source: text,
+          sourceLang,
+          translated,
+          targetLang,
+          at: Date.now(),
+          latencyMs: latency,
+        },
+      ]);
+
+      // 3. Speak the translation out loud so you can hear what the peer
+      //    would have heard. This uses server TTS (ElevenLabs) when keyed
+      //    or browser speechSynthesis otherwise.
+      await speak(translated, { language: targetLang, voiceId });
+    },
+    [muted, yourLang, peerLang, voiceId, speak],
+  );
+
+  const { listening, interim, isSupported, start, stop } = useSpeechRecognition({
+    lang: toLocale(yourLang),
+    onFinal: handleFinal,
+  });
+
+  // ---- Call timer ----
   useEffect(() => {
     if (state !== "live") return;
     const t = window.setInterval(() => setElapsed((n) => n + 1), 1000);
@@ -52,74 +118,113 @@ export function Dialer({ voices }: { voices: VoicePreset[] }) {
     return () => window.clearInterval(t);
   }, [state]);
 
-  // Auto-scroll
+  // ---- Auto-scroll ----
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [turns, composing]);
+  }, [turns, interim]);
 
   const yourLangObj = findLanguage(yourLang);
   const peerLangObj = findLanguage(peerLang);
   const voice = voices.find((v) => v.id === voiceId);
-
-  const latency = useMemo(
+  const displayLatency = useMemo(
     () => estimatedLatencyMs(peerLang),
     [peerLang],
   );
 
-  function startCall() {
+  // ---- Call lifecycle ----
+  const startCall = useCallback(() => {
     setState("ringing");
     setTurns([]);
     setElapsed(0);
-    scriptIdxRef.current = 0;
-    setTimeout(() => {
+    callStartedRef.current = new Date().toISOString();
+    window.setTimeout(() => {
       setState("live");
-      pumpNextTurn();
-    }, 1400);
-  }
+      start();
+    }, 900);
+  }, [start]);
 
-  function endCall() {
+  const endCall = useCallback(async () => {
     setState("ended");
+    stop();
+    stopSpeaking();
     if (timerRef.current) window.clearInterval(timerRef.current);
-  }
 
-  function resetCall() {
+    // Persist the call to the server so it shows up in /calls.
+    if (turnsRef.current.length > 0 && callStartedRef.current) {
+      try {
+        await fetch("/api/calls", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            direction: "outbound",
+            peerNumber: number,
+            yourLang,
+            peerLang,
+            voiceId,
+            startedAt: callStartedRef.current,
+            endedAt: new Date().toISOString(),
+            transcript: turnsRef.current.map((t) => ({
+              id: t.id,
+              at: new Date(t.at).toISOString(),
+              speaker: t.speaker,
+              source: t.source,
+              sourceLang: t.sourceLang,
+              translated: t.translated,
+              targetLang: t.targetLang,
+            })),
+          }),
+        });
+      } catch (err) {
+        console.warn("[tuwa dialer] failed to save call:", err);
+      }
+    }
+  }, [stop, stopSpeaking, number, yourLang, peerLang, voiceId]);
+
+  const resetCall = useCallback(() => {
     setState("idle");
     setTurns([]);
-    setComposing("");
     setElapsed(0);
-  }
+  }, []);
 
-  function pumpNextTurn() {
-    const line = SAMPLE_SCRIPT[scriptIdxRef.current];
-    if (!line) return;
-    scriptIdxRef.current += 1;
-    const sourceLang = line.speaker === "you" ? yourLang : peerLang;
-    const targetLang = line.speaker === "you" ? peerLang : yourLang;
-
-    // "Composing" indicator while translation is streaming in
-    setComposing(line.speaker === "you" ? "you are speaking…" : "peer is speaking…");
-    window.setTimeout(() => {
-      const translated = translate(line.text, targetLang);
+  const injectPeerTurn = useCallback(
+    async (sample: string) => {
+      const sourceLang = peerLang;
+      const targetLang = yourLang;
+      let translated = sample;
+      let latency = 0;
+      try {
+        const res = await fetch("/api/translate", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text: sample, from: sourceLang, to: targetLang }),
+        });
+        if (res.ok) {
+          const json = await res.json();
+          translated = json.translated ?? sample;
+          latency = json.latencyMs ?? 0;
+        }
+      } catch {
+        /* ignore */
+      }
       setTurns((prev) => [
         ...prev,
         {
-          id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          speaker: line.speaker,
-          source: line.text,
+          id: `tr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          speaker: "peer",
+          source: sample,
           sourceLang,
           translated,
           targetLang,
           at: Date.now(),
+          latencyMs: latency,
         },
       ]);
-      setComposing("");
-      if (scriptIdxRef.current < SAMPLE_SCRIPT.length) {
-        window.setTimeout(pumpNextTurn, 1800);
-      }
-    }, 1200);
-  }
+      await speak(translated, { language: targetLang });
+    },
+    [peerLang, yourLang, speak],
+  );
 
   const mm = String(Math.floor(elapsed / 60)).padStart(2, "0");
   const ss = String(elapsed % 60).padStart(2, "0");
@@ -193,12 +298,20 @@ export function Dialer({ voices }: { voices: VoicePreset[] }) {
             </button>
           )}
           {(state === "ringing" || state === "live") && (
-            <button
-              onClick={endCall}
-              className="flex w-full items-center justify-center gap-2 rounded-full bg-red-500 py-4 text-base font-semibold text-white transition hover:bg-red-600"
-            >
-              <PhoneDownIcon /> End call
-            </button>
+            <div className="space-y-2">
+              <button
+                onClick={endCall}
+                className="flex w-full items-center justify-center gap-2 rounded-full bg-red-500 py-4 text-base font-semibold text-white transition hover:bg-red-600"
+              >
+                <PhoneDownIcon /> End call
+              </button>
+              <button
+                onClick={() => setMuted((m) => !m)}
+                className="flex w-full items-center justify-center gap-2 rounded-full border border-ink-200 bg-white py-2 text-xs font-medium text-ink-700"
+              >
+                {muted ? "🔇 Unmute mic" : "🎙 Mute mic"}
+              </button>
+            </div>
           )}
           {state === "ended" && (
             <div className="flex flex-col gap-2">
@@ -219,8 +332,9 @@ export function Dialer({ voices }: { voices: VoicePreset[] }) {
         </div>
 
         <p className="mt-4 text-center text-[11px] text-ink-400">
-          Demo only. No real numbers are dialed. Voice:{" "}
-          <span className="text-ink-600">{voice?.label}</span>
+          Demo dialer. Uses your microphone via the Web Speech API.
+          <br />
+          Voice: <span className="text-ink-600">{voice?.label}</span>
         </p>
       </div>
 
@@ -231,7 +345,9 @@ export function Dialer({ voices }: { voices: VoicePreset[] }) {
             <div
               className={`h-2.5 w-2.5 rounded-full ${
                 state === "live"
-                  ? "bg-green-500"
+                  ? listening
+                    ? "bg-green-500"
+                    : "bg-yellow-400"
                   : state === "ringing"
                   ? "animate-pulse bg-yellow-400"
                   : state === "ended"
@@ -242,7 +358,8 @@ export function Dialer({ voices }: { voices: VoicePreset[] }) {
             <div className="text-sm font-medium">
               {state === "idle" && "Ready"}
               {state === "ringing" && "Ringing…"}
-              {state === "live" && "Live · translating in real time"}
+              {state === "live" &&
+                (listening ? "Live · listening" : "Live · paused")}
               {state === "ended" && "Call ended"}
             </div>
           </div>
@@ -255,7 +372,11 @@ export function Dialer({ voices }: { voices: VoicePreset[] }) {
               {" ⇄ "}
               {peerLangObj?.flag} {peerLangObj?.native}
             </span>
-            <span>latency ~{latency}ms</span>
+            {translateProvider && (
+              <span className="font-mono text-[11px] text-ink-400">
+                {translateProvider} · {displayLatency}ms
+              </span>
+            )}
           </div>
         </div>
 
@@ -265,7 +386,7 @@ export function Dialer({ voices }: { voices: VoicePreset[] }) {
           style={{ maxHeight: 520 }}
         >
           {turns.length === 0 && state === "idle" && (
-            <EmptyHint />
+            <EmptyHint isSupported={isSupported} />
           )}
           {state === "ringing" && (
             <div className="flex h-full items-center justify-center text-sm text-ink-400">
@@ -277,18 +398,29 @@ export function Dialer({ voices }: { voices: VoicePreset[] }) {
             {turns.map((t) => (
               <TurnBubble key={t.id} turn={t} />
             ))}
-            {composing && state === "live" && (
+            {interim && state === "live" && (
               <div className="flex items-center gap-2 text-xs text-ink-400">
-                <Waveform bars={10} /> {composing}
+                <Waveform bars={10} />{" "}
+                <span className="italic">&ldquo;{interim}&rdquo;</span>
               </div>
             )}
           </div>
         </div>
 
         {state === "live" && (
-          <div className="border-t border-ink-100 px-6 py-4 text-xs text-ink-500">
-            You can switch languages mid-call. Try picking a different
-            &quot;You speak&quot; or &quot;They hear&quot; — tuwa adapts on the next turn.
+          <div className="flex flex-wrap items-center gap-3 border-t border-ink-100 px-6 py-4 text-xs text-ink-500">
+            <span className="font-medium text-ink-700">
+              Simulate peer reply:
+            </span>
+            {PEER_SAMPLES.map((s) => (
+              <button
+                key={s.label}
+                onClick={() => injectPeerTurn(s.text(peerLang))}
+                className="rounded-full border border-ink-200 bg-white px-3 py-1 text-ink-600 hover:border-ink-900 hover:text-ink-900"
+              >
+                {s.label}
+              </button>
+            ))}
           </div>
         )}
       </div>
@@ -296,15 +428,58 @@ export function Dialer({ voices }: { voices: VoicePreset[] }) {
   );
 }
 
-function EmptyHint() {
+const PEER_SAMPLES: {
+  label: string;
+  text: (lang: string) => string;
+}[] = [
+  {
+    label: "greeting",
+    text: (l) =>
+      ({
+        ja: "こんにちは、ご用件をお伺いします。",
+        zh: "你好，请问有什么可以帮您？",
+        ko: "안녕하세요, 무엇을 도와드릴까요?",
+        es: "Hola, ¿en qué puedo ayudarle?",
+        fr: "Bonjour, en quoi puis-je vous aider ?",
+        de: "Hallo, wie kann ich Ihnen helfen?",
+      }[l] ?? "Hello, how can I help you?"),
+  },
+  {
+    label: "ask name",
+    text: (l) =>
+      ({
+        ja: "お名前をお伺いできますか？",
+        zh: "请问您贵姓？",
+        ko: "성함을 알려주시겠어요?",
+        es: "¿Me podría dar su nombre?",
+        fr: "Puis-je avoir votre nom ?",
+        de: "Darf ich Ihren Namen erfahren?",
+      }[l] ?? "May I have your name, please?"),
+  },
+  {
+    label: "confirm",
+    text: (l) =>
+      ({
+        ja: "ご予約を確定いたしました。ありがとうございます。",
+        zh: "已经为您确认了，感谢您的来电。",
+        ko: "예약이 확정되었습니다. 감사합니다.",
+        es: "Su reserva ha sido confirmada. ¡Gracias!",
+        fr: "Votre réservation est confirmée. Merci beaucoup.",
+        de: "Ihre Reservierung ist bestätigt. Vielen Dank.",
+      }[l] ?? "Your reservation is confirmed. Thank you."),
+  },
+];
+
+function EmptyHint({ isSupported }: { isSupported: boolean }) {
   return (
     <div className="flex h-full flex-col items-center justify-center text-center">
       <div className="rounded-full bg-ink-50 p-4">
         <PhoneIcon size={24} />
       </div>
       <p className="mt-5 max-w-sm text-sm text-ink-500">
-        Start a call to see real-time translation land here. Every turn is
-        transcribed in both languages.
+        {isSupported
+          ? "Press Start call, then speak into your mic. tuwa will transcribe, translate, and speak the other side."
+          : "Your browser doesn't support the Web Speech API. Try Chrome or Edge, or set ELEVENLABS_API_KEY + DEEPGRAM_API_KEY to use the server path."}
       </p>
     </div>
   );
@@ -315,11 +490,7 @@ function TurnBubble({ turn }: { turn: TurnRow }) {
   const src = findLanguage(turn.sourceLang);
   const dst = findLanguage(turn.targetLang);
   return (
-    <div
-      className={`flex flex-col ${
-        isYou ? "items-end" : "items-start"
-      }`}
-    >
+    <div className={`flex flex-col ${isYou ? "items-end" : "items-start"}`}>
       <div
         className={`max-w-[78%] rounded-2xl px-4 py-3 ${
           isYou
@@ -332,17 +503,16 @@ function TurnBubble({ turn }: { turn: TurnRow }) {
         </div>
         <div className="mt-1 text-[15px] leading-snug">{turn.source}</div>
       </div>
-      <div
-        className={`mt-1.5 max-w-[78%] rounded-2xl border border-dashed px-4 py-2 text-sm ${
-          isYou
-            ? "border-ink-200 text-ink-500"
-            : "border-ink-200 text-ink-500"
-        }`}
-      >
+      <div className="mt-1.5 max-w-[78%] rounded-2xl border border-dashed border-ink-200 px-4 py-2 text-sm text-ink-500">
         <span className="mr-2 text-[10px] uppercase tracking-wider text-ink-400">
           → {dst?.flag} {dst?.native}
         </span>
         {turn.translated}
+        {typeof turn.latencyMs === "number" && turn.latencyMs > 0 && (
+          <span className="ml-2 font-mono text-[10px] text-ink-400">
+            {turn.latencyMs}ms
+          </span>
+        )}
       </div>
     </div>
   );

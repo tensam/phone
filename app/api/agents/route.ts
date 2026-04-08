@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
+import crypto from "node:crypto";
 import { addAgent, getStore, randomId } from "@/lib/store";
 import type { ExternalAgent } from "@/lib/store";
+
+export const runtime = "nodejs";
 
 const VALID_PROVIDERS: ExternalAgent["provider"][] = [
   "openclaw",
@@ -14,7 +17,7 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
-  const body = await req.json();
+  const body = await req.json().catch(() => ({}));
   const provider = body.provider as ExternalAgent["provider"];
   if (!VALID_PROVIDERS.includes(provider)) {
     return NextResponse.json({ error: "invalid provider" }, { status: 400 });
@@ -29,6 +32,8 @@ export async function POST(req: Request) {
     allowOutbound: Boolean(body.allowOutbound ?? true),
     voiceId: String(body.voiceId ?? "v_default_you"),
     createdAt: new Date().toISOString(),
+    // Generate a real shared secret so webhook requests are signable.
+    secret: crypto.randomBytes(24).toString("hex"),
   });
   return NextResponse.json({ agent });
 }
